@@ -126,10 +126,14 @@ export default function ProjectsPage() {
                 }`}
               >
                 <Image
-                  src={project.imageUrl}
+                  src={
+                    project.imageProvider === 'imagekit'
+                      ? `${project.imageUrl}?tr=w-400,q-75,f-auto`
+                      : project.imageUrl
+                  }
                   alt={project.title}
                   fill
-                  unoptimized={project.imageUrl.startsWith("data:")}
+                  unoptimized={project.imageProvider === 'imagekit' || project.imageUrl.startsWith("data:")}
                   sizes={
                     useBentoFeature && index === 0
                       ? "(max-width: 1024px) 100vw, 66vw"

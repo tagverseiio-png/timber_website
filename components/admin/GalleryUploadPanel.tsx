@@ -2,14 +2,23 @@
 
 import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
-import { Upload, X, CheckCircle2, AlertCircle, ImagePlus } from "lucide-react";
+import {
+  Upload,
+  X,
+  CheckCircle2,
+  AlertCircle,
+  ImagePlus,
+} from "lucide-react";
 import {
   GALLERY_CATEGORIES,
   titleFromFilename,
   formatBytes,
   validateGalleryFile,
 } from "@/lib/gallery/types";
-import { uploadGalleryPhoto } from "@/lib/gallery/service";
+import {
+  uploadGalleryPhotoToImageKit,
+  RateLimitError,
+} from "@/lib/gallery/service";
 
 interface QueuedPhoto {
   localId: string;
@@ -22,6 +31,17 @@ interface QueuedPhoto {
   progress: number;
   status: "ready" | "uploading" | "done" | "error";
   errorMsg?: string;
+  imageKitFileId?: string;
+  retryCount?: number;
+  // Duplicate detection
+  sourceFileHash?: string; // Hash of source file for dedup check
+}
+
+// Firebase Auth token for API routes
+interface UploadPanelState {
+  user: import("firebase/auth").User | null;
+  idToken: string | null;
+  isLoadingToken: boolean;
 }
 
 interface GalleryUploadPanelProps {
@@ -30,7 +50,9 @@ interface GalleryUploadPanelProps {
 }
 
 /**
- * Multi-photo drag-and-drop and file-picker uploader for Firebase Storage + Firestore.
+ * Multi-photo drag-and-drop and file-picker uploader for ImageKit CDN.
+ * Images are uploaded directly from browser to ImageKit CDN with server-signed tokens.
+ * Metadata is then saved to Firestore.
  */
 export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPanelProps) {
   const [queue, setQueue] = useState<QueuedPhoto[]>([]);
@@ -111,57 +133,109 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
     );
   };
 
+  const MAX_CONCURRENT = 3;
+  const MAX_ATTEMPTS = 3;
+  const MAX_RATE_LIMIT_WAITS = 30;
+  const uploadingIdsRef = useRef<Set<string>>(new Set());
+
+  /** Upload one photo (with retries): ImageKit CDN → Firestore `imageUrl`. */
+  const uploadOne = async (item: QueuedPhoto, orderIndex: number): Promise<boolean> => {
+    // Duplicate-upload guard: never upload the same queue item twice at once.
+    if (uploadingIdsRef.current.has(item.localId)) return false;
+    uploadingIdsRef.current.add(item.localId);
+
+    try {
+      let attempt = 1;
+      let rateLimitWaits = 0;
+      while (attempt <= MAX_ATTEMPTS) {
+        updateQueuedItem(item.localId, {
+          status: "uploading",
+          progress: 0,
+          errorMsg: undefined,
+          retryCount: attempt - 1,
+        });
+        try {
+          const docId = await uploadGalleryPhotoToImageKit(
+            item.file,
+            {
+              title: item.title,
+              description: item.description,
+              category: item.category,
+              orderIndex,
+              isActive: item.isActive,
+            },
+            (pct) => updateQueuedItem(item.localId, { progress: pct })
+          );
+          updateQueuedItem(item.localId, {
+            status: "done",
+            progress: 100,
+            imageKitFileId: docId,
+          });
+          return true;
+        } catch (err: unknown) {
+          // Rate limited (HTTP 429): wait for Retry-After, then retry the SAME
+          // photo without using up a failure attempt. The photo stays queued.
+          if (err instanceof RateLimitError && rateLimitWaits < MAX_RATE_LIMIT_WAITS) {
+            rateLimitWaits++;
+            await new Promise((r) => setTimeout(r, (err.retryAfterSeconds + 1) * 1000));
+            continue;
+          }
+          const message = err instanceof Error ? err.message : "Upload failed.";
+          console.error("[gallery] ImageKit upload attempt failed:", err);
+          if (attempt === MAX_ATTEMPTS) {
+            updateQueuedItem(item.localId, { status: "error", errorMsg: message });
+            return false;
+          }
+          await new Promise((r) => setTimeout(r, 800 * attempt));
+          attempt++;
+        }
+      }
+      return false;
+    } finally {
+      uploadingIdsRef.current.delete(item.localId);
+    }
+  };
+
   const handleUploadAll = async () => {
-    const pending = queue.filter((item) => item.status === "ready" || item.status === "error");
-    if (pending.length === 0) return;
+    const toUpload = queueRef.current.filter(
+      (item) => item.status === "ready" || item.status === "error"
+    );
+    if (toUpload.length === 0) return;
 
     setIsUploading(true);
-    let successCount = 0;
-    let failCount = 0;
+    let success = 0;
+    let failed = 0;
+    let cursor = 0;
 
-    // Upload sequentially in predictable order so orderIndex stays clean.
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i];
-      updateQueuedItem(item.localId, { status: "uploading", progress: 0, errorMsg: undefined });
-
-      try {
-        await uploadGalleryPhoto(
-          item.file,
-          {
-            title: item.title,
-            description: item.description,
-            category: item.category,
-            orderIndex: nextOrderIndex + i,
-            isActive: item.isActive,
-          },
-          (pct) => updateQueuedItem(item.localId, { progress: pct })
-        );
-        updateQueuedItem(item.localId, { status: "done", progress: 100 });
-        successCount++;
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : "Upload failed.";
-        updateQueuedItem(item.localId, { status: "error", errorMsg: message });
-        failCount++;
+    // Controlled concurrency worker pool
+    const worker = async () => {
+      while (cursor < toUpload.length) {
+        const index = cursor++;
+        const ok = await uploadOne(toUpload[index], nextOrderIndex + index);
+        if (ok) success++;
+        else failed++;
       }
-    }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(MAX_CONCURRENT, toUpload.length) }, worker)
+    );
 
     setIsUploading(false);
-
-    if (successCount > 0 && failCount === 0) {
-      notify("success", `Uploaded ${successCount} gallery ${successCount === 1 ? "photo" : "photos"}.`);
-      // Clear completed items automatically so the panel is ready for the next batch.
+    if (failed === 0) {
+      notify("success", `Uploaded ${success} gallery ${success === 1 ? "photo" : "photos"} to ImageKit.`);
+      // Remove finished items from the staging list.
       setQueue((prev) => {
         prev.filter((q) => q.status === "done").forEach((q) => URL.revokeObjectURL(q.previewUrl));
         return prev.filter((q) => q.status !== "done");
       });
-    } else if (successCount > 0) {
-      notify("error", `Uploaded ${successCount} photo(s); ${failCount} failed. Check errors below.`);
     } else {
-      notify("error", "Upload failed. Verify Firebase Storage and Firestore rules/permissions.");
+      notify("error", `Uploaded ${success} photo(s); ${failed} failed. See errors below.`);
     }
   };
 
-  const pendingCount = queue.filter((q) => q.status === "ready" || q.status === "error").length;
+  const pendingCount = queue.filter(
+    (q) => q.status === "ready" || q.status === "error"
+  ).length;
 
   return (
     <div className="bg-white p-6 rounded-lg shadow-sm mb-8 border-l-4 border-timber-darkwood">
@@ -169,8 +243,8 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
         <div>
           <h2 className="text-xl font-serif text-timber-darkwood">Upload Gallery Photos</h2>
           <p className="text-gray-600 text-sm mt-1">
-            Select or drag multiple images (JPG, PNG, WebP · max 5 MB each). Files are stored in
-            Firebase Storage and details in Cloud Firestore.
+            Select or drag multiple images (JPG, PNG, WebP · max 5 MB each). Images are
+            stored on ImageKit CDN and details are saved to Cloud Firestore.
           </p>
         </div>
         <div className="flex items-center gap-2 self-start md:self-auto">
@@ -357,15 +431,34 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
                 {item.status === "done" && (
                   <p className="text-xs text-green-700 flex items-center gap-1 font-medium">
                     <CheckCircle2 className="w-4 h-4" />
-                    Uploaded to Storage &amp; Firestore
+                    Uploaded to ImageKit & Firestore
                   </p>
                 )}
 
                 {item.status === "error" && (
-                  <p className="text-xs text-red-600 flex items-center gap-1">
-                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  <div className="flex items-center gap-2 text-xs">
+                    <AlertCircle className="w-3 h-3 text-red-600" />
                     <span>{item.errorMsg || "Upload failed"}</span>
-                  </p>
+                    {item.retryCount !== undefined && (
+                      <span className="ml-2 text-gray-500"> (retry {item.retryCount + 1}/3)</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        // Move item back to ready status for retry
+                        setQueue((prev) =>
+                          prev.map((q) =>
+                            q.localId === item.localId
+                              ? { ...q, status: "ready", progress: 0, errorMsg: undefined, retryCount: 0 }
+                              : q
+                          )
+                        );
+                      }}
+                      className="ml-1 text-timber-teal hover:text-timber-teal/90 text-xs underline"
+                    >
+                      Retry
+                    </button>
+                  </div>
                 )}
               </div>
             ))}

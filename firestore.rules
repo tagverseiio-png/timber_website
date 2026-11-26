@@ -3,10 +3,14 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Must match ADMIN_EMAILS in server/src/adminAuth.js and lib/auth/admin.ts.
+    // Email admins must have a VERIFIED email; otherwise the `admin` custom claim is required.
     function isAdmin() {
       return request.auth != null && (
         request.auth.token.admin == true ||
-        (request.auth.token.email != null && request.auth.token.email.matches('(?i)^(admin@timber_ts\\.com|admin@tgtimber\\.com|admin@tg-timber\\.com|admin@tg\\.timber|admin@timberteak\\.com|admin@timber-ts\\.com|.*@timber\\.com)$'))
+        (request.auth.token.email_verified == true &&
+         request.auth.token.email != null &&
+         request.auth.token.email.lower().matches('^(admin@timber\\.com|admin@timber_ts\\.com|admin@timber-ts\\.com|admin@tgtimber\\.com|admin@tg-timber\\.com|admin@tg\\.timber|admin@timberteak\\.com)$'))
       );
     }
 
@@ -14,6 +18,30 @@ service cloud.firestore {
       allow read: if resource == null || resource.data.isActive == true || isAdmin();
       allow create, update, delete: if isAdmin();
     }
+
+    // Shared rate-limit counters for the ImageKit API routes (60 requests / minute).
+    // An admin may only touch their OWN counter, and only to:
+    //   - create it (count 1, windowStart = now),
+    //   - increment it by exactly 1 (windowStart unchanged), or
+    //   - reset it to 1 once the 60s window has expired.
+    // Counters can never be lowered, reset early, or deleted from the client.
+    match /rateLimits/{uid} {
+      allow read: if isAdmin() && request.auth.uid == uid;
+      allow create: if isAdmin() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['count', 'windowStart'])
+        && request.resource.data.count == 1
+        && request.resource.data.windowStart == request.time;
+      allow update: if isAdmin() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['count', 'windowStart'])
+        && (
+          (request.resource.data.windowStart == resource.data.windowStart
+            && request.resource.data.count == resource.data.count + 1)
+          ||
+          (resource.data.windowStart + duration.value(60, 's') <= request.time
+            && request.resource.data.count == 1
+            && request.resource.data.windowStart == request.time)
+        );
+      allow delete: if false;
+    }
   }
 }
-

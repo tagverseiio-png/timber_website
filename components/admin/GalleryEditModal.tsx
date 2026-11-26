@@ -11,7 +11,10 @@ import {
   validateGalleryFile,
   type GalleryItem,
 } from "@/lib/gallery/types";
-import { updateGalleryPhoto } from "@/lib/gallery/service";
+import {
+  updateGalleryPhoto,
+  deleteGalleryPhoto,
+} from "@/lib/gallery/service";
 
 interface GalleryEditModalProps {
   item: GalleryItem;
@@ -20,10 +23,6 @@ interface GalleryEditModalProps {
   notify: (kind: "success" | "error", msg: string) => void;
 }
 
-/**
- * Edit modal for modifying gallery image metadata in Firestore and optionally
- * replacing the underlying photo in Firebase Storage.
- */
 export function GalleryEditModal({
   item,
   onClose,
@@ -33,6 +32,12 @@ export function GalleryEditModal({
   const [replacementFile, setReplacementFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string>(item.imageUrl);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const [imageProvider, setImageProvider] = useState<'firebase' | 'imagekit'>(
+    item.imageProvider || 'firebase'
+  );
+  const [imageKitFileId, setImageKitFileId] = useState<string>(
+    item.imageKitFileId || ''
+  );
 
   useEffect(() => {
     return () => {
@@ -74,7 +79,6 @@ export function GalleryEditModal({
   const onSubmit = async (raw: GalleryItemFormInput) => {
     const values = galleryItemSchema.parse(raw);
     try {
-      if (replacementFile) setUploadPct(0);
       await updateGalleryPhoto(
         item.id,
         {
@@ -87,7 +91,9 @@ export function GalleryEditModal({
         {
           newFile: replacementFile ?? undefined,
           previousStoragePath: item.storagePath,
+          previousImageKitFileId: item.imageKitFileId,
           onProgress: (pct) => setUploadPct(pct),
+          imageProvider: imageProvider,
         }
       );
       setUploadPct(null);
@@ -95,7 +101,10 @@ export function GalleryEditModal({
       onClose();
     } catch (err: unknown) {
       setUploadPct(null);
-      notify("error", err instanceof Error ? err.message : "Failed to update gallery photo.");
+      notify(
+        "error",
+        err instanceof Error ? err.message : "Failed to update gallery photo."
+      );
     }
   };
 
@@ -133,12 +142,21 @@ export function GalleryEditModal({
             <div className="flex-1 min-w-0 space-y-2 w-full">
               <div className="text-xs text-gray-500 space-y-0.5">
                 <p className="truncate">
-                  <span className="font-medium text-gray-700">File:</span> {replacementFile?.name || item.fileName || "Stored image"}
+                  <span className="font-medium text-gray-700">File:</span>
+                  {replacementFile?.name || item.fileName || "Stored image"}
                 </p>
                 <p>
                   <span className="font-medium text-gray-700">Size:</span>{" "}
-                  {formatBytes(replacementFile?.size ?? item.fileSize)}
+                  {formatBytes(
+                    replacementFile?.size ?? item.fileSize
+                  )}
                 </p>
+                {imageProvider === 'imagekit' && imageKitFileId && (
+                  <p>
+                    <span className="font-medium text-gray-700">ImageKit File ID:</span>
+                    {imageKitFileId}
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-gray-700 mb-1">
@@ -160,6 +178,12 @@ export function GalleryEditModal({
                     />
                   </div>
                   <p className="text-xs text-gray-600 mt-1">Uploading replacement… {uploadPct}%</p>
+                </div>
+              )}
+              {imageProvider === 'imagekit' && imageKitFileId && (
+                <div className="mt-3 p-3 bg-gray-50 rounded border border-gray-200 text-xs">
+                  <p className="font-medium text-gray-700">ImageKit File ID:</p>
+                  <p className="mt-1 break-all">{imageKitFileId}</p>
                 </div>
               )}
             </div>
@@ -235,4 +259,3 @@ export function GalleryEditModal({
     </div>
   );
 }
-

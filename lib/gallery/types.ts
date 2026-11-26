@@ -1,23 +1,28 @@
 import type { Timestamp } from "firebase/firestore";
 
 /**
- * Canonical Firestore gallery image record stored in the `gallery` collection.
- * Binary image assets live in Firebase Storage under `gallery/<filename>`.
+ * Canonical Firestore gallery image record.
+ * Images may live in Firebase Storage or ImageKit CDN, identified by `imageProvider`.
  */
 export interface GalleryItem {
   id: string;
   title: string;
   description: string;
   category: string;
-  imageUrl: string;
-  storagePath: string;
-  fileName: string;
-  fileSize: number;
-  contentType: string;
+  imageUrl: string; // Display URL (Firebase Storage or ImageKit CDN)
+  storagePath: string; // Firebase Storage path (empty if in ImageKit)
+  fileName: string; // Original filename
+  fileSize: number; // File size in bytes
+  contentType: string; // MIME type
   orderIndex: number;
   isActive: boolean;
   createdAt?: number;
   updatedAt?: number;
+
+  // ImageKit metadata (optional; empty/absent = Firebase Storage)
+  imageKitFileId: string; // ImageKit unique file ID
+  imageKitFilePath: string; // ImageKit file path/folder
+  imageProvider: 'firebase' | 'imagekit'; // Which service hosts the image
 }
 
 export type RawGalleryDoc = Record<string, unknown>;
@@ -74,20 +79,44 @@ export function toGalleryItem(id: string, raw: RawGalleryDoc): GalleryItem {
   const orderNum = Number(raw.orderIndex);
   const sizeNum = Number(raw.fileSize);
 
+  const imageUrl = typeof raw.imageUrl === "string" ? raw.imageUrl : "";
+  const storagePath = typeof raw.storagePath === "string" ? raw.storagePath : "";
+  const fileName = typeof raw.fileName === "string" ? raw.fileName : "";
+  const contentType = typeof raw.contentType === "string" ? raw.contentType : "image/jpeg";
+
+  // Determine image provider based on URL or stored metadata
+  const imageProvider: 'firebase' | 'imagekit' = (() => {
+    if (typeof raw.imageProvider === "string" && (raw.imageProvider === 'firebase' || raw.imageProvider === 'imagekit')) {
+      return raw.imageProvider;
+    }
+    // Fallback: detect from imageUrl pattern
+    if (imageUrl && imageUrl.includes('firebasestorage.googleapis.com')) {
+      return 'firebase';
+    }
+    if (imageUrl && imageUrl.includes('ik.imagekit.io')) {
+      return 'imagekit';
+    }
+    return 'firebase'; // Default to Firebase for backward compatibility
+  })();
+
   return {
     id,
     title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "Untitled Photo",
     description: typeof raw.description === "string" ? raw.description : "",
     category: typeof raw.category === "string" && raw.category.trim() ? raw.category : "Other",
-    imageUrl: typeof raw.imageUrl === "string" ? raw.imageUrl : "",
-    storagePath: typeof raw.storagePath === "string" ? raw.storagePath : "",
-    fileName: typeof raw.fileName === "string" ? raw.fileName : "",
+    imageUrl,
+    storagePath,
+    fileName,
     fileSize: Number.isFinite(sizeNum) && sizeNum >= 0 ? sizeNum : 0,
-    contentType: typeof raw.contentType === "string" ? raw.contentType : "image/jpeg",
+    contentType,
     orderIndex: Number.isInteger(orderNum) && orderNum >= 0 ? orderNum : 0,
     isActive: raw.isActive !== false,
     createdAt: toMillis(raw.createdAt),
     updatedAt: toMillis(raw.updatedAt),
+    // ImageKit metadata - preserve existing values or default to Firebase
+    imageKitFileId: typeof raw.imageKitFileId === "string" ? raw.imageKitFileId : "",
+    imageKitFilePath: typeof raw.imageKitFilePath === "string" ? raw.imageKitFilePath : "",
+    imageProvider,
   };
 }
 
