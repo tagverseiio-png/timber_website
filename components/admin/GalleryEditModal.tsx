@@ -160,7 +160,7 @@ export function GalleryEditModal({
               </div>
               <div>
                 <label className="block text-xs font-medium text-gray-700 mb-1">
-                  Replace Photo (optional · JPG/PNG/WebP, max 5 MB)
+                  Replace Photo (optional · JPG/PNG/WebP, max 10 MB)
                 </label>
                 <input
                   type="file"

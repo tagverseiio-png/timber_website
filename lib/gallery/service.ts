@@ -35,46 +35,6 @@ async function getAdminIdToken(): Promise<string> {
   }
 }
 
-/** Ask the server for a signed ImageKit upload token (admin only). */
-async function fetchImageKitSignature(fileName: string): Promise<{
-  token: string;
-  signature: string;
-  expire: number;
-  publicKey?: string;
-  urlEndpoint?: string;
-}> {
-  const idToken = await getAdminIdToken();
-  let res: Response;
-  try {
-    res = await fetch(
-      `/api/imagekit/upload-signature?fileName=${encodeURIComponent(fileName)}`,
-      { cache: "no-store", headers: { Authorization: `Bearer ${idToken}` } }
-    );
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Could not reach /api/imagekit/upload-signature (${msg}). Ensure the dev server is running.`);
-  }
-  if (!res.ok) {
-    let detail = "";
-    try {
-      detail = (await res.json()).error || "";
-    } catch {
-      /* ignore */
-    }
-    if (res.status === 429) {
-      const retryAfter = Number(res.headers.get("Retry-After"));
-      throw new RateLimitError(
-        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 5,
-        detail || "Rate limit reached"
-      );
-    }
-    throw new Error(
-      `Failed to get ImageKit upload signature (${res.status})${detail ? `: ${detail}` : ""}`
-    );
-  }
-  return res.json();
-}
-
 /** Thrown when the server answers 429; `retryAfterSeconds` comes from Retry-After. */
 export class RateLimitError extends Error {
   retryAfterSeconds: number;
@@ -83,6 +43,143 @@ export class RateLimitError extends Error {
     this.name = "RateLimitError";
     this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+/** Base class for structured errors returned by the server upload route. */
+export class GalleryUploadApiError extends Error {
+  status: number;
+  code: string;
+  details: Record<string, unknown>;
+  constructor(message: string, status: number, code: string, details: Record<string, unknown> = {}) {
+    super(message);
+    this.name = "GalleryUploadApiError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/** HTTP 409 with code DUPLICATE: identical content already exists in the gallery. */
+export class DuplicateGalleryPhotoError extends GalleryUploadApiError {
+  constructor(message: string, details: Record<string, unknown> = {}) {
+    super(message, 409, "DUPLICATE", details);
+    this.name = "DuplicateGalleryPhotoError";
+  }
+}
+
+/** HTTP 4xx validation failure: retrying the same bytes will not help. */
+export class GalleryValidationError extends GalleryUploadApiError {
+  constructor(message: string, details: Record<string, unknown> = {}) {
+    super(message, 400, "VALIDATION", details);
+    this.name = "GalleryValidationError";
+  }
+}
+
+interface ServerUploadResult {
+  success: boolean;
+  docId: string;
+  sha1: string;
+  width: number;
+  height: number;
+  lowRes: boolean;
+  fileSize: number;
+  contentType: string;
+  imageUrl: string;
+  originalUrl: string;
+  gridUrl: string;
+  fullUrl: string;
+  imageKitFileId: string;
+  imageKitFilePath: string;
+  unchanged?: boolean;
+}
+
+/** Send bytes and metadata to the server-only upload endpoint with progress. */
+async function postGalleryUpload(
+  file: File,
+  metadata: UploadMetadataInput,
+  onProgress?: (percent: number) => void,
+  docId?: string
+): Promise<ServerUploadResult> {
+  const idToken = await getAdminIdToken();
+  const form = new FormData();
+  form.append("file", file);
+  form.append("title", metadata.title);
+  form.append("description", metadata.description);
+  form.append("category", metadata.category);
+  form.append("orderIndex", String(metadata.orderIndex));
+  form.append("isActive", metadata.isActive ? "true" : "false");
+  if (docId) form.append("docId", docId);
+
+  return new Promise<ServerUploadResult>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/imagekit/upload");
+    xhr.setRequestHeader("Authorization", `Bearer ${idToken}`);
+    xhr.timeout = 120_000;
+
+    xhr.upload.onprogress = (event: ProgressEvent<EventTarget>) => {
+      if (!event.lengthComputable || event.total <= 0) return;
+      onProgress?.(Math.min(85, Math.round((event.loaded / event.total) * 85)));
+    };
+
+    xhr.onload = () => {
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        /* keep an empty payload */
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve(payload as unknown as ServerUploadResult);
+        return;
+      }
+
+      const baseMessage =
+        typeof payload.error === "string" ? payload.error : `Upload failed (${xhr.status}).`;
+      const code = typeof payload.code === "string" ? payload.code : "";
+      const diagnostics =
+        payload.diagnostics && typeof payload.diagnostics === "object"
+          ? (payload.diagnostics as Record<string, unknown>)
+          : null;
+      const diagSummary =
+        diagnostics && process.env.NODE_ENV !== "production"
+          ? ` [${String(diagnostics.firestoreOperation || "firestore")}: ${String(
+              diagnostics.firestoreStatus || xhr.status
+            )} ${String(diagnostics.firestoreStatusText || "")}${
+              diagnostics.classification ? ` ${String(diagnostics.classification)}` : ""
+            }]`
+          : "";
+      const message = `${baseMessage}${diagSummary}`;
+      if (xhr.status === 429) {
+        const retryAfter = Number(xhr.getResponseHeader("Retry-After"));
+        reject(
+          new RateLimitError(
+            Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 5,
+            message
+          )
+        );
+        return;
+      }
+      if (xhr.status === 409 && code === "DUPLICATE") {
+        reject(new DuplicateGalleryPhotoError(message, payload));
+        return;
+      }
+      if (code === "METADATA_FAILED") {
+        reject(new GalleryUploadApiError(message, xhr.status, code, payload));
+        return;
+      }
+      if (xhr.status >= 400 && xhr.status < 500) {
+        reject(new GalleryValidationError(message, payload));
+        return;
+      }
+      reject(new GalleryUploadApiError(message, xhr.status, code, payload));
+    };
+
+    xhr.onerror = () => reject(new Error("Network error while uploading the image."));
+    xhr.ontimeout = () => reject(new Error("Upload timed out. Please try again."));
+    xhr.send(form);
+  });
 }
 import {
   toGalleryItem,
@@ -127,79 +224,20 @@ interface StoredUploadResult {
   imageKitFileId?: string;
   imageKitFilePath?: string;
   imageProvider: "firebase" | "imagekit";
+  sha1?: string;
+  width?: number;
+  height?: number;
+  originalUrl?: string;
+  gridUrl?: string;
+  fullUrl?: string;
+  lowRes?: boolean;
+  reused?: boolean;
 }
 
 function buildSafeStoragePath(fileName: string): string {
   const sanitized = fileName.replace(/[^a-zA-Z0-9._-]+/g, "_");
   const suffix = Math.random().toString(36).slice(2, 8);
   return `${GALLERY_STORAGE_DIR}/${Date.now()}_${suffix}_${sanitized}`;
-}
-
-/**
- * Upload a file directly to ImageKit CDN with a signed token from server API.
- */
-async function uploadFileToImageKit(
-  file: File,
-  token: string,
-  signature: string,
-  expire: number,
-  publicKey?: string,
-  urlEndpoint?: string,
-  onProgress?: (percent: number) => void
-): Promise<StoredUploadResult> {
-  const validationError = validateGalleryFile(file);
-  if (validationError) {
-    throw new Error(validationError);
-  }
-
-  const fileName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${file.name.replace(
-    /[^a-zA-Z0-9._-]+/g,
-    "_"
-  )}`;
-
-  const pubKey = publicKey || process.env.NEXT_PUBLIC_IMAGEKIT_PUBLIC_KEY || "";
-  const endpoint =
-    urlEndpoint ||
-    process.env.NEXT_PUBLIC_IMAGEKIT_URL_ENDPOINT ||
-    "https://upload.imagekit.io";
-
-  const formData = new FormData();
-  formData.append("file", file);
-  formData.append("fileName", fileName);
-  formData.append("token", token);
-  formData.append("signature", signature);
-  formData.append("expire", expire.toString());
-  formData.append("publicKey", pubKey);
-  formData.append("folder", "/timber/gallery/");
-
-  onProgress?.(20);
-
-  const uploadUrl = "https://upload.imagekit.io/api/v1/files/upload";
-
-  const response = await fetch(uploadUrl, {
-    method: "POST",
-    body: formData,
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`ImageKit upload failed: ${response.status} - ${errorText}`);
-  }
-
-  onProgress?.(80);
-  const data = await response.json();
-  onProgress?.(100);
-
-  return {
-    imageUrl: data.url || "",
-    storagePath: "",
-    fileName,
-    fileSize: file.size,
-    contentType: file.type,
-    imageKitFileId: data.fileId || "",
-    imageKitFilePath: `/timber/gallery/${fileName}`,
-    imageProvider: "imagekit",
-  };
 }
 
 /**
@@ -378,7 +416,8 @@ export async function uploadGalleryPhoto(
 }
 
 /**
- * Upload a photo to ImageKit CDN and save its metadata in Firestore.
+ * Legacy signature-based entry point. Kept for compatibility; validation,
+ * hashing, upload, and Firestore writes now happen in the server route.
  */
 export async function uploadGalleryPhotoImageKit(
   file: File,
@@ -390,59 +429,28 @@ export async function uploadGalleryPhotoImageKit(
   publicKey?: string,
   urlEndpoint?: string
 ): Promise<string> {
-  const result = await uploadFileToImageKit(
-    file,
-    token,
-    signature,
-    expire,
-    publicKey,
-    urlEndpoint,
-    onProgress
-  );
-
-  const docRef = await addDoc(collection(firestore, GALLERY_COLLECTION), {
-    title: metadata.title.trim() || "Untitled Photo",
-    description: metadata.description.trim(),
-    category: metadata.category.trim() || "Other",
-    imageUrl: result.imageUrl,
-    storagePath: "",
-    fileName: result.fileName,
-    fileSize: result.fileSize,
-    contentType: result.contentType,
-    orderIndex: metadata.orderIndex,
-    isActive: metadata.isActive,
-    imageKitFileId: result.imageKitFileId || "",
-    imageKitFilePath: result.imageKitFilePath || "",
-    imageProvider: "imagekit",
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  return docRef.id;
+  void token;
+  void signature;
+  void expire;
+  void publicKey;
+  void urlEndpoint;
+  const result = await postGalleryUpload(file, metadata, onProgress);
+  return result.docId;
 }
 
 /**
- * One-call upload: get signature → upload to ImageKit → save the CDN URL and
- * metadata into Firestore `gallery` (field `imageUrl`). Returns the document ID.
+ * Server-mediated upload: validate bytes → SHA-1 dedupe → ImageKit → Firestore.
+ * Returns the new gallery document ID.
  */
 export async function uploadGalleryPhotoToImageKit(
   file: File,
   metadata: UploadMetadataInput,
   onProgress?: (percent: number) => void
 ): Promise<string> {
-  const sig = await fetchImageKitSignature(
-    file.name.replace(/\.[^.]+$/, "") + "_" + Date.now()
-  );
-  return uploadGalleryPhotoImageKit(
-    file,
-    sig.token,
-    sig.signature,
-    sig.expire,
-    metadata,
-    onProgress,
-    sig.publicKey,
-    sig.urlEndpoint
-  );
+  const validationError = validateGalleryFile(file);
+  if (validationError) throw new GalleryValidationError(validationError);
+  const result = await postGalleryUpload(file, metadata, onProgress);
+  return result.docId;
 }
 
 /** Check which ImageKit fileIds already exist in the gallery collection. */
@@ -528,52 +536,68 @@ export async function updateGalleryPhoto(
   const provider =
     options?.imageProvider || (options?.previousImageKitFileId ? "imagekit" : "firebase");
   let replacement: StoredUploadResult | null = null;
+  let serverManaged = false;
 
   if (options?.newFile) {
     if (provider === "imagekit") {
       const validationError = validateGalleryFile(options.newFile);
-      if (validationError) {
-        throw new Error(validationError);
-      }
+      if (validationError) throw new GalleryValidationError(validationError);
 
-      const sigData = await fetchImageKitSignature(
-        options.newFile.name.replace(/\.[^.]+$/, "") + "_" + Date.now()
-      );
-      replacement = await uploadFileToImageKit(
+      const result = await postGalleryUpload(
         options.newFile,
-        sigData.token,
-        sigData.signature,
-        sigData.expire,
-        sigData.publicKey,
-        sigData.urlEndpoint,
-        options.onProgress
+        metadata,
+        options.onProgress,
+        id
       );
+      serverManaged = true;
+      replacement = {
+        imageUrl: result.imageUrl,
+        storagePath: "",
+        fileName: "",
+        fileSize: result.fileSize,
+        contentType: result.contentType,
+        imageKitFileId: result.imageKitFileId,
+        imageKitFilePath: result.imageKitFilePath,
+        imageProvider: "imagekit",
+        sha1: result.sha1,
+        width: result.width,
+        height: result.height,
+        originalUrl: result.originalUrl,
+        gridUrl: result.gridUrl,
+        fullUrl: result.fullUrl,
+        lowRes: result.lowRes,
+        reused: result.unchanged,
+      };
     } else {
       replacement = await uploadFileToStorage(options.newFile, options.onProgress);
     }
   }
 
-  const docRef = doc(firestore, GALLERY_COLLECTION, id);
-  await updateDoc(docRef, {
-    title: metadata.title.trim() || "Untitled Photo",
-    description: metadata.description.trim(),
-    category: metadata.category.trim() || "Other",
-    orderIndex: metadata.orderIndex,
-    isActive: metadata.isActive,
-    ...(replacement
-      ? {
-          imageUrl: replacement.imageUrl,
-          storagePath: replacement.storagePath,
-          fileName: replacement.fileName,
-          fileSize: replacement.fileSize,
-          contentType: replacement.contentType,
-          imageKitFileId: replacement.imageKitFileId || "",
-          imageKitFilePath: replacement.imageKitFilePath || "",
-          imageProvider: replacement.imageProvider,
-        }
-      : {}),
-    updatedAt: serverTimestamp(),
-  });
+  // ImageKit replacements already update Firestore on the server so validation
+  // and metadata can never be split across two clients.
+  if (!serverManaged) {
+    const docRef = doc(firestore, GALLERY_COLLECTION, id);
+    await updateDoc(docRef, {
+      title: metadata.title.trim() || "Untitled Photo",
+      description: metadata.description.trim(),
+      category: metadata.category.trim() || "Other",
+      orderIndex: metadata.orderIndex,
+      isActive: metadata.isActive,
+      ...(replacement
+        ? {
+            imageUrl: replacement.imageUrl,
+            storagePath: replacement.storagePath,
+            fileName: replacement.fileName,
+            fileSize: replacement.fileSize,
+            contentType: replacement.contentType,
+            imageKitFileId: replacement.imageKitFileId || "",
+            imageKitFilePath: replacement.imageKitFilePath || "",
+            imageProvider: replacement.imageProvider,
+          }
+        : {}),
+      updatedAt: serverTimestamp(),
+    });
+  }
 
   // If a replacement image was uploaded, clean up old assets
   if (replacement) {
@@ -584,7 +608,7 @@ export async function updateGalleryPhoto(
         // Non-blocking cleanup
       }
     }
-    if (options?.previousImageKitFileId) {
+    if (options?.previousImageKitFileId && !replacement.reused) {
       try {
         await deleteImageKitFile(options.previousImageKitFileId, { orphan: true });
       } catch (err) {

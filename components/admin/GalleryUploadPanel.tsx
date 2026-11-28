@@ -18,6 +18,8 @@ import {
 import {
   uploadGalleryPhotoToImageKit,
   RateLimitError,
+  GalleryValidationError,
+  DuplicateGalleryPhotoError,
 } from "@/lib/gallery/service";
 
 interface QueuedPhoto {
@@ -29,12 +31,36 @@ interface QueuedPhoto {
   category: string;
   isActive: boolean;
   progress: number;
-  status: "ready" | "uploading" | "done" | "error";
+  status: "ready" | "uploading" | "done" | "duplicate" | "error";
   errorMsg?: string;
-  imageKitFileId?: string;
+  width?: number;
+  height?: number;
+  sha1?: string;
+  duplicateTitle?: string;
   retryCount?: number;
-  // Duplicate detection
-  sourceFileHash?: string; // Hash of source file for dedup check
+}
+
+/** Read decoded dimensions in the browser; Sharp remains server-only. */
+async function measureImageDimensions(file: File): Promise<{ width: number; height: number }> {
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(file);
+    const size = { width: bitmap.width, height: bitmap.height };
+    bitmap.close();
+    return size;
+  }
+  return await new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new window.Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve({ width: 0, height: 0 });
+    };
+    img.src = url;
+  });
 }
 
 // Firebase Auth token for API routes
@@ -104,6 +130,19 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
     }
     if (accepted.length > 0) {
       setQueue((prev) => [...prev, ...accepted]);
+      // Decode locally only for display feedback; authoritative dimensions and
+      // EXIF correction are calculated by Sharp on the server.
+      for (const item of accepted) {
+        void measureImageDimensions(item.file)
+          .then(({ width, height }) => {
+            if (width > 0 && height > 0) {
+              updateQueuedItem(item.localId, { width, height });
+            }
+          })
+          .catch(() => {
+            /* server validation will surface unreadable files */
+          });
+      }
     }
   };
 
@@ -155,7 +194,7 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
           retryCount: attempt - 1,
         });
         try {
-          const docId = await uploadGalleryPhotoToImageKit(
+          await uploadGalleryPhotoToImageKit(
             item.file,
             {
               title: item.title,
@@ -169,10 +208,26 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
           updateQueuedItem(item.localId, {
             status: "done",
             progress: 100,
-            imageKitFileId: docId,
           });
           return true;
         } catch (err: unknown) {
+          // Duplicate content and validation errors are final: retrying the
+          // same bytes cannot succeed and would waste rate-limit budget.
+          if (err instanceof DuplicateGalleryPhotoError) {
+            updateQueuedItem(item.localId, {
+              status: "duplicate",
+              progress: 0,
+              duplicateTitle:
+                typeof err.details.title === "string" ? err.details.title : undefined,
+              sha1: typeof err.details.sha1 === "string" ? err.details.sha1 : undefined,
+              errorMsg: err.message,
+            });
+            return false;
+          }
+          if (err instanceof GalleryValidationError) {
+            updateQueuedItem(item.localId, { status: "error", errorMsg: err.message });
+            return false;
+          }
           // Rate limited (HTTP 429): wait for Retry-After, then retry the SAME
           // photo without using up a failure attempt. The photo stays queued.
           if (err instanceof RateLimitError && rateLimitWaits < MAX_RATE_LIMIT_WAITS) {
@@ -243,7 +298,7 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
         <div>
           <h2 className="text-xl font-serif text-timber-darkwood">Upload Gallery Photos</h2>
           <p className="text-gray-600 text-sm mt-1">
-            Select or drag multiple images (JPG, PNG, WebP · max 5 MB each). Images are
+            Select or drag multiple images (JPG, PNG, WebP · max 10 MB each). Images are
             stored on ImageKit CDN and details are saved to Cloud Firestore.
           </p>
         </div>
@@ -313,7 +368,7 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
           Click to choose multiple photos or drag and drop them here
         </p>
         <p className="text-xs text-gray-500 mt-1">
-          Supports JPG, PNG, and WebP up to 5 MB per photo
+          Supports JPG, PNG, and WebP up to 10 MB per photo
         </p>
       </div>
 
@@ -368,6 +423,11 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
                       <p className="text-xs text-gray-500 truncate" title={item.file.name}>
                         {item.file.name} · {formatBytes(item.file.size)}
                       </p>
+                      {item.width && item.height && (
+                        <p className="text-[11px] text-gray-500">
+                          {item.width} × {item.height} px
+                        </p>
+                      )}
                       {item.status !== "uploading" && (
                         <button
                           type="button"
@@ -433,6 +493,17 @@ export function GalleryUploadPanel({ nextOrderIndex, notify }: GalleryUploadPane
                     <CheckCircle2 className="w-4 h-4" />
                     Uploaded to ImageKit & Firestore
                   </p>
+                )}
+
+                {item.status === "duplicate" && (
+                  <div className="text-xs text-amber-700 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      Duplicate skipped
+                      {item.duplicateTitle ? ` · “${item.duplicateTitle}”` : ""}
+                      {item.sha1 ? ` · SHA-1 ${item.sha1.slice(0, 10)}…` : ""}
+                    </span>
+                  </div>
                 )}
 
                 {item.status === "error" && (

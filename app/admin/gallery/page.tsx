@@ -15,6 +15,7 @@ import {
   formatBytes,
   type GalleryItem,
 } from "@/lib/gallery/types";
+import { getGalleryVariantUrl } from "@/lib/gallery/imagekitUrls";
 import {
   deleteGalleryPhoto,
   setAllGalleryVisibility,
@@ -517,11 +518,19 @@ export default function AdminGalleryPage() {
                       <div className="relative aspect-[4/3] bg-gray-100 overflow-hidden">
                         {item.imageUrl && (
                           <Image
-                            src={
-                              item.imageProvider === 'imagekit'
-                                ? `${item.imageUrl}?tr=w-400,q-75,f-auto`
-                                : item.imageUrl
-                            }
+                            src={getGalleryVariantUrl(
+                              {
+                                provider: item.imageProvider,
+                                url: item.imageUrl,
+                                originalUrl: item.originalUrl,
+                                gridUrl: item.gridUrl,
+                                fullUrl: item.fullUrl,
+                                width: item.width,
+                                height: item.height,
+                                lowRes: item.lowRes,
+                              },
+                              "grid"
+                            )}
                             alt={item.title}
                             fill
                             unoptimized={item.imageProvider === 'imagekit'}

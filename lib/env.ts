@@ -36,12 +36,9 @@ const RAZORPAY_KEY_ID =
 const PAYMENT_API_URL =
   process.env.NEXT_PUBLIC_PAYMENT_API_URL || "https://pay.timberteak.com";
 
-const IMAGEKIT_URL_ENDPOINT =
-  process.env.NEXT_PUBLIC_IMAGEKIT_URL_ENDPOINT || "";
-const IMAGEKIT_PUBLIC_KEY =
-  process.env.IMAGEKIT_PUBLIC_KEY || "";
-const IMAGEKIT_PRIVATE_KEY =
-  process.env.IMAGEKIT_PRIVATE_KEY || "";
+// ImageKit credentials are intentionally absent here: this module is imported
+// by client components, so only NEXT_PUBLIC_* values may live in it.
+// The server-only helpers in server/src/imagekit.js read the private key.
 
 export const env = {
   firebase: {
@@ -58,11 +55,6 @@ export const env = {
   currency: CURRENCY,
   razorpayKeyId: RAZORPAY_KEY_ID,
   paymentApiUrl: PAYMENT_API_URL,
-  imagekit: {
-    urlEndpoint: IMAGEKIT_URL_ENDPOINT,
-    publicKey: IMAGEKIT_PUBLIC_KEY,
-    privateKey: IMAGEKIT_PRIVATE_KEY,
-  },
 } as const;
 
 export type AppEnv = typeof env;

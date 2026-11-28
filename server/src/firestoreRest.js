@@ -14,14 +14,34 @@ export const RATE_WINDOW_MS = 60 * 1000;
 const RESET_AFTER_MS = RATE_WINDOW_MS + 2000;
 
 export class FirestoreAccessError extends Error {
-  constructor(message, status) {
+  constructor(message, status, details = {}) {
     super(message);
     this.name = 'FirestoreAccessError';
     this.status = status;
+    this.operation = details.operation || 'request';
+    this.firestoreStatus = details.firestoreStatus || '';
+    this.firestoreMessage = details.firestoreMessage || '';
+    this.rawBody = details.rawBody || '';
+    if (details.cause) this.cause = details.cause;
   }
 }
 
-async function fsRequest(url, idToken, { method = 'POST', body } = {}) {
+export function redactDocId(docId) {
+  const id = String(docId || '');
+  if (id.length <= 12) return `${id.slice(0, 4)}…`;
+  return `${id.slice(0, 8)}…${id.slice(-4)}`;
+}
+
+export function sanitizeFirestoreMessage(message) {
+  return String(message || '')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]')
+    .replace(/(\/documents\/gallery\/)([A-Za-z0-9_-]+)/g, (_, prefix, id) => `${prefix}${redactDocId(id)}`)
+    .replace(/(\/documents\/rateLimits\/)([A-Za-z0-9_-]+)/g, (_, prefix, id) => `${prefix}${redactDocId(id)}`)
+    .slice(0, 500);
+}
+
+async function fsRequest(url, idToken, { method = 'POST', body, operation } = {}) {
   const res = await fetch(url, {
     method,
     headers: {
@@ -34,18 +54,30 @@ async function fsRequest(url, idToken, { method = 'POST', body } = {}) {
   if (res.status === 404 && method === 'GET') return { notFound: true };
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    const op = url.split(':').pop()?.split('/').pop() || 'request';
-    console.error(`[firestoreRest] ${method} ${op} -> ${res.status}:`, errText);
+    const op = operation || url.split(':').pop()?.split('/').pop() || 'request';
+    let firestoreStatus = String(res.status);
     let firestoreMsg = errText;
     try {
       const parsed = JSON.parse(errText);
       if (parsed?.error?.message) {
-        firestoreMsg = `${parsed.error.status || res.status}: ${parsed.error.message}`;
+        firestoreStatus = String(parsed.error.status || res.status);
+        firestoreMsg = parsed.error.message;
       }
     } catch {
       /* keep raw text */
     }
-    throw new FirestoreAccessError(`Firestore ${op} failed (${res.status}): ${firestoreMsg}`, res.status);
+    const safeMsg = sanitizeFirestoreMessage(firestoreMsg);
+    console.error(`[firestoreRest] ${method} ${op} -> ${res.status} ${firestoreStatus}: ${safeMsg}`);
+    throw new FirestoreAccessError(
+      `Firestore ${op} failed (${res.status}): ${sanitizeFirestoreMessage(firestoreStatus)}: ${safeMsg}`,
+      res.status,
+      {
+        operation: op,
+        firestoreStatus: sanitizeFirestoreMessage(firestoreStatus),
+        firestoreMessage: safeMsg,
+        rawBody: sanitizeFirestoreMessage(errText),
+      }
+    );
   }
   return res.status === 204 ? {} : res.json();
 }
@@ -129,6 +161,139 @@ export async function consumeRateLimit(uid, idToken) {
 }
 
 const DOC_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const SHA1 = /^[a-f0-9]{40}$/;
+
+/** Convert plain JS values into Firestore REST field values. */
+function toFirestoreFields(fields) {
+  const out = {};
+  for (const [key, value] of Object.entries(fields || {})) {
+    if (value === undefined) continue;
+    if (typeof value === 'string') out[key] = { stringValue: value };
+    else if (typeof value === 'boolean') out[key] = { booleanValue: value };
+    else if (typeof value === 'number') {
+      out[key] = Number.isInteger(value)
+        ? { integerValue: String(value) }
+        : { doubleValue: value };
+    } else if (value === null) out[key] = { nullValue: null };
+    else throw new FirestoreAccessError(`Unsupported Firestore field type: ${key}`, 400);
+  }
+  return out;
+}
+
+function fromFirestoreValue(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  if ('stringValue' in value) return value.stringValue;
+  if ('integerValue' in value) return Number(value.integerValue);
+  if ('doubleValue' in value) return Number(value.doubleValue);
+  if ('booleanValue' in value) return value.booleanValue;
+  if ('timestampValue' in value) return value.timestampValue;
+  if ('nullValue' in value) return null;
+  return undefined;
+}
+
+function documentToGalleryRecord(document) {
+  if (!document) return null;
+  const id = String(document.name || '').split('/').pop() || '';
+  const fields = document.fields || {};
+  return {
+    id,
+    title: fromFirestoreValue(fields.title) || '',
+    imageUrl: fromFirestoreValue(fields.imageUrl) || '',
+    originalUrl: fromFirestoreValue(fields.originalUrl) || '',
+    gridUrl: fromFirestoreValue(fields.gridUrl) || '',
+    fullUrl: fromFirestoreValue(fields.fullUrl) || '',
+    imageKitFileId: fromFirestoreValue(fields.imageKitFileId) || '',
+    imageKitFilePath: fromFirestoreValue(fields.imageKitFilePath) || '',
+    fileName: fromFirestoreValue(fields.fileName) || '',
+    fileSize: Number(fromFirestoreValue(fields.fileSize)) || 0,
+    width: Number(fromFirestoreValue(fields.width)) || 0,
+    height: Number(fromFirestoreValue(fields.height)) || 0,
+    lowRes: fromFirestoreValue(fields.lowRes) === true,
+    sha1: fromFirestoreValue(fields.sha1) || '',
+  };
+}
+
+/**
+ * Find one gallery document by content SHA-1. A single-field equality query
+ * uses Firestore's automatic index, so no collection scan is required.
+ */
+export async function findGalleryDocBySha1(sha1, idToken) {
+  if (!SHA1.test(sha1 || '')) return null;
+  const rows = await fsRequest(`${BASE}:runQuery`, idToken, {
+    operation: 'findGalleryDocBySha1',
+    body: {
+      structuredQuery: {
+        from: [{ collectionId: 'gallery' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'sha1' },
+            op: 'EQUAL',
+            value: { stringValue: sha1 },
+          },
+        },
+        limit: 1,
+      },
+    },
+  });
+  if (!Array.isArray(rows)) return null;
+  const row = rows.find((item) => item.document);
+  return documentToGalleryRecord(row && row.document);
+}
+
+function galleryDocResourceName(docId) {
+  return `${DB}/gallery/${docId}`;
+}
+
+/** Create gallery/{docId} only if it does not already exist. */
+export async function createGalleryDoc(docId, fields, idToken) {
+  if (!DOC_ID.test(docId || '')) throw new FirestoreAccessError('Invalid gallery doc ID', 400);
+  const name = galleryDocResourceName(docId);
+  try {
+    await fsRequest(`${BASE}:commit`, idToken, {
+      operation: 'createGalleryDoc',
+      body: {
+        writes: [
+          {
+            update: { name, fields: toFirestoreFields(fields) },
+            currentDocument: { exists: false },
+          },
+        ],
+      },
+    });
+  } catch (err) {
+    if (err instanceof FirestoreAccessError) {
+      err.targetDocId = redactDocId(docId);
+    }
+    throw err;
+  }
+  return docId;
+}
+
+/** Update an existing gallery/{docId} document with only the supplied fields. */
+export async function updateGalleryDoc(docId, fields, idToken) {
+  if (!DOC_ID.test(docId || '')) throw new FirestoreAccessError('Invalid gallery doc ID', 400);
+  const name = galleryDocResourceName(docId);
+  const firestoreFields = toFirestoreFields(fields);
+  try {
+    await fsRequest(`${BASE}:commit`, idToken, {
+      operation: 'updateGalleryDoc',
+      body: {
+        writes: [
+          {
+            update: { name, fields: firestoreFields },
+            updateMask: { fieldPaths: Object.keys(firestoreFields) },
+            currentDocument: { exists: true },
+          },
+        ],
+      },
+    });
+  } catch (err) {
+    if (err instanceof FirestoreAccessError) {
+      err.targetDocId = redactDocId(docId);
+    }
+    throw err;
+  }
+}
 
 /** Read `gallery/{docId}` as the admin. Returns the imageKitFileId or null if missing. */
 export async function getGalleryDocFileId(docId, idToken) {

@@ -23,6 +23,15 @@ export interface GalleryItem {
   imageKitFileId: string; // ImageKit unique file ID
   imageKitFilePath: string; // ImageKit file path/folder
   imageProvider: 'firebase' | 'imagekit'; // Which service hosts the image
+
+  // Optimization metadata (optional; legacy documents render without these)
+  sha1?: string;
+  width?: number;
+  height?: number;
+  originalUrl?: string;
+  gridUrl?: string;
+  fullUrl?: string;
+  lowRes?: boolean;
 }
 
 export type RawGalleryDoc = Record<string, unknown>;
@@ -54,7 +63,7 @@ export const GALLERY_CATEGORIES = [
   "Other",
 ] as const;
 
-export const MAX_GALLERY_UPLOAD_BYTES = 5 * 1024 * 1024;
+export const MAX_GALLERY_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const ALLOWED_GALLERY_MIME_TYPES = [
   "image/jpeg",
   "image/png",
@@ -117,6 +126,15 @@ export function toGalleryItem(id: string, raw: RawGalleryDoc): GalleryItem {
     imageKitFileId: typeof raw.imageKitFileId === "string" ? raw.imageKitFileId : "",
     imageKitFilePath: typeof raw.imageKitFilePath === "string" ? raw.imageKitFilePath : "",
     imageProvider,
+    // Optional optimization fields; absent values are left undefined so legacy
+    // documents keep using their existing URLs.
+    sha1: typeof raw.sha1 === "string" ? raw.sha1 : undefined,
+    width: Number.isFinite(Number(raw.width)) && Number(raw.width) > 0 ? Number(raw.width) : undefined,
+    height: Number.isFinite(Number(raw.height)) && Number(raw.height) > 0 ? Number(raw.height) : undefined,
+    originalUrl: typeof raw.originalUrl === "string" ? raw.originalUrl : undefined,
+    gridUrl: typeof raw.gridUrl === "string" ? raw.gridUrl : undefined,
+    fullUrl: typeof raw.fullUrl === "string" ? raw.fullUrl : undefined,
+    lowRes: typeof raw.lowRes === "boolean" ? raw.lowRes : undefined,
   };
 }
 
@@ -140,13 +158,19 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-/** Validate file type and 5 MB storage limit before uploading. */
+/** Client-side pre-check; the server repeats all validation on the real bytes. */
 export function validateGalleryFile(file: File): string | null {
-  if (!ALLOWED_GALLERY_MIME_TYPES.includes(file.type as (typeof ALLOWED_GALLERY_MIME_TYPES)[number])) {
+  const extension = file.name.split(".").pop()?.toLowerCase() || "";
+  const extensionAllowed =
+    (file.type === "image/jpeg" && (extension === "jpg" || extension === "jpeg")) ||
+    (file.type === "image/png" && extension === "png") ||
+    (file.type === "image/webp" && extension === "webp");
+
+  if (!ALLOWED_GALLERY_MIME_TYPES.includes(file.type as (typeof ALLOWED_GALLERY_MIME_TYPES)[number]) || !extensionAllowed) {
     return `"${file.name}": Only JPG, PNG, or WebP images are allowed.`;
   }
   if (file.size > MAX_GALLERY_UPLOAD_BYTES) {
-    return `"${file.name}": File must be under 5 MB.`;
+    return `"${file.name}": File must be 10 MB or smaller.`;
   }
   return null;
 }

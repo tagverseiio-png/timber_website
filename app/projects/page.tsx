@@ -6,6 +6,7 @@ import Link from "next/link";
 import { ScrollReveal } from "@/components/ui/ScrollReveal";
 import { subscribePublicGalleryPhotos } from "@/lib/gallery/service";
 import { GALLERY_CATEGORIES, type GalleryItem } from "@/lib/gallery/types";
+import { getGalleryVariantUrl } from "@/lib/gallery/imagekitUrls";
 
 export default function ProjectsPage() {
   const [items, setItems] = useState<GalleryItem[]>([]);
@@ -126,11 +127,19 @@ export default function ProjectsPage() {
                 }`}
               >
                 <Image
-                  src={
-                    project.imageProvider === 'imagekit'
-                      ? `${project.imageUrl}?tr=w-400,q-75,f-auto`
-                      : project.imageUrl
-                  }
+                  src={getGalleryVariantUrl(
+                    {
+                      provider: project.imageProvider,
+                      url: project.imageUrl,
+                      originalUrl: project.originalUrl,
+                      gridUrl: project.gridUrl,
+                      fullUrl: project.fullUrl,
+                      width: project.width,
+                      height: project.height,
+                      lowRes: project.lowRes,
+                    },
+                    "grid"
+                  )}
                   alt={project.title}
                   fill
                   unoptimized={project.imageProvider === 'imagekit' || project.imageUrl.startsWith("data:")}
