@@ -3,6 +3,7 @@
 import Image from "next/image";
 import { Pencil, X } from "lucide-react";
 import { formatBytes, type GalleryItem } from "@/lib/gallery/types";
+import { getGalleryVariantUrl } from "@/lib/gallery/imagekitUrls";
 
 interface GalleryLightboxModalProps {
   item: GalleryItem;
@@ -18,6 +19,20 @@ export function GalleryLightboxModal({
   onClose,
   onEdit,
 }: GalleryLightboxModalProps) {
+  const src = getGalleryVariantUrl(
+    {
+      provider: item.imageProvider,
+      url: item.imageUrl,
+      originalUrl: item.originalUrl,
+      gridUrl: item.gridUrl,
+      fullUrl: item.fullUrl,
+      width: item.width,
+      height: item.height,
+      lowRes: item.lowRes,
+    },
+    "full"
+  );
+
   return (
     <div
       className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4"
@@ -31,12 +46,12 @@ export function GalleryLightboxModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="relative w-full h-[55vh] sm:h-[62vh] bg-gray-900">
-          {item.imageUrl && (
+          {src && (
             <Image
-              src={item.imageUrl}
+              src={src}
               alt={item.title}
               fill
-              unoptimized={item.imageUrl.startsWith("data:")}
+              unoptimized={item.imageProvider === "imagekit" || src.startsWith("data:")}
               className="object-contain"
             />
           )}
